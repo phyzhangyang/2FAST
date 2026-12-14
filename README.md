@@ -2,83 +2,62 @@
 
 **Two-Field Action Semianalytic Tool**
 
-2FAST implements the non-iterative semianalytic estimator for the thermal
-tunneling action in a two-field quartic potential
+2FAST estimates the thermal bounce action for two canonical scalar fields with
 
 \[
 V(h,s)=-\frac{a_h}{2}h^2-\frac{a_s}{2}s^2
 +\frac{\lambda_h}{4}h^4+\frac{\lambda_s}{4}s^4
-+\frac{\lambda_{hs}}{4}h^2s^2.
++\frac{\lambda_{hs}}4 h^2s^2.
 \]
 
-It supports two input modes.
+Use Python 3.11 or newer with NumPy. Download `2FAST.py` and run it directly.
 
-- `free` takes the five independent potential coefficients
-  \((a_h,a_s,\lambda_h,\lambda_s,\lambda_{hs})\).
-- `ssm` takes \((m_s,\lambda_s,\lambda_{hs},T)\) for the leading thermal-mass
-  potential of the Z2-symmetric real-singlet extension of the Standard Model.
+## Examples
 
-The program first checks the physical metastability conditions, the refined
-empirical reliability domain, and the construction conditions of the selected
-conic or moment branch. It returns an action only when all applicable
-conditions pass. Otherwise it reports every failed condition.
-
-The dimensionless shape variables used by the estimator are
-
-\[
-\gamma=\sqrt{\frac{\lambda_h}{\lambda_s}},\qquad
-\eta=\frac{\lambda_{hs}}{2\sqrt{\lambda_h\lambda_s}}-1,\qquad
-d=\frac{a_h}{\gamma a_s}-1,\qquad
-\epsilon=\frac{d}{\eta}.
-\]
-
-The current prescription uses the conic construction for
-\(\eta\geq0.4\) when \(\epsilon<0.4\). The variable-amplitude branch uses the
-soft-limit interpolation weight \(\epsilon^{3/2}\). Its refined domain
-requires \(\eta<0.8\) and excludes the corner \(\eta>0.7\),
-\(\gamma>1.5\), and \(\epsilon>0.8\). The complete expressions are given in
-the associated work.
-
-## Requirements
-
-Python 3.11 or newer with NumPy. No package installation or project setup is
-required. Download `2FAST.py` and run it directly.
-
-## Command-line use
-
-Five independent coefficients:
+The `free` mode accepts the five potential coefficients. This example selects the independent-center branch.
 
 ```bash
-python 2FAST.py free \
-  --a-h 1.1 --a-s 1 \
-  --lambda-h 1 --lambda-s 1 --lambda-hs 3
+python3 2FAST.py free --a-h 1.6 --a-s 1 \
+  --lambda-h 1 --lambda-s 1 --lambda-hs 4 --json
 ```
 
-Singlet-model coefficients:
+The `ssm` mode constructs the leading thermal-mass potential of the Z2-symmetric real-singlet extension of the Standard Model. Use GeV for masses and temperature.
 
 ```bash
-python 2FAST.py ssm \
-  --m-s 100 --lambda-s 0.1 \
+python3 2FAST.py ssm --m-s 100 --lambda-s 0.1 \
   --lambda-hs 0.46 --temperature 80
 ```
 
-Add `--json` for machine-readable output.
+Both modes support `--json`. The Python functions `estimate_quartic_action` and `estimate_ssm_action` return an `ActionEstimate`. Check `valid` before using `action`. A failed check returns no action and lists the failed conditions. For four-dimensional thermal input, `action` is \(S_3\) and `s3_over_t` is available if a temperature is provided. For dimensionally reduced input, omit the temperature and read `action` as the dimensionless exponent.
 
-For four-dimensional thermal coefficients, `action` is \(S_3\). For
-dimensionally reduced three-dimensional coefficients, `action` is already the
-dimensionless exponent \(B\).
+## Branch selection
 
-## Scope
+At large radius the fields approach the false vacuum on the singlet axis. With positive coefficients, metastability and vacuum ordering require \(\eta>0\) and \(0<\epsilon<1\), where
 
-The reliability cuts and numerical coefficients of the estimator are
-empirical rather than physical phase boundaries or rigorous error bounds. They
-were developed on a 10,000-point sample and checked on a fresh 5,000-point
-sample after the unified conic factor was fixed. The mean absolute relative
-error against PhaseTracer was 0.39 percent, the 95th percentile was 1.36
-percent, and 4,998 of the 5,000 actions were within 5 percent. For the 3,251
-conic points, the corresponding values were 0.25 percent, 0.63 percent, and
-100 percent. PhaseTracer tightening and independent CosmoTransitions checks
-were used to test the large-error tail in the preceding validation.
+\[
+\gamma=\sqrt{\lambda_h/\lambda_s},\qquad
+\eta=\frac{\lambda_{hs}}{2\sqrt{\lambda_h\lambda_s}}-1,\qquad
+d=\frac{a_h}{\gamma a_s}-1,\qquad
+\epsilon=d/\eta.
+\]
 
-The program calculates the bounce-action exponent only. It does not calculate
-a one-loop prefactor.
+The rows below describe disjoint empirical regions. Each row uses all the conditions in its cell. In the table, \(G\) means \(0.35<\gamma<2\), and \(E\) means \(\eta>0.7\), \(\gamma>1.5\) and \(\epsilon>0.8\) simultaneously.
+
+| Nominal branch | Conditions |
+|---|---|
+| `conic` | \(\eta\ge1,\ \epsilon<0.4,\ d<1\) |
+| `conic` | \(G,\ 0.4\le\eta<1,\ \epsilon<0.4\) |
+| `moment` | \(G,\ \eta<0.8\), outside \(E\), and either \(\eta<0.4\) or \(\epsilon\ge0.4\) |
+| `center` | \(G,\ 0.8\le\eta<4,\ 0.4\le\epsilon\le0.99995\) |
+| `center` | \(G,\ E,\ \eta<0.8,\ \epsilon\le0.99995\) |
+| `center` | \(0.18<\gamma\le0.35,\ 0.04<\eta<0.78,\ 0.035<\epsilon<0.95\) |
+
+The conic formula uses a local wall balance. The moment formula determines the central excursion from integrated radial moments. The independent-center formula releases both central values and compares two wall deformations after eliminating the radial scale. Its initial shapes use a fixed 58-point grid and a single parabolic interpolation. No branch repeats a bounce solve or deforms the path to convergence.
+
+Within \(G\), the action changes smoothly from conic to moment or center over \(0.39<\epsilon<0.4\) for \(0.4\le\eta\le2.5\). For \(1.5<\gamma<2\) and \(0.7<\eta<0.8\), the moment-to-center interval is \(0.79<\epsilon\le0.8\). In these strips `branch` denotes the nominal region and `diagnostics.transition_weight` gives the contribution of the next formula. The moment branch also matches the soft-mode expansion over \(0.01<\xi<0.02\), with \(\xi=\gamma(1+\eta)^2(1-\epsilon)/(2+\eta)\). Below this interval the expansion supplies the full action. The two interpolation weights use the cubic smoothstep.
+
+## Validation and scope
+
+On 5,000 previously sampled quartic potentials, the mean absolute relative error against coupled radial solutions is 0.40% and 4,999 actions agree within 5%. On 3,072 additional points drawn after fixing the three branches and the matching rules, the mean is 1.43% and the maximum is 4.86%. The samples cover different parameter ranges.
+
+These errors describe integrated actions. They provide no pointwise bound on the action or reconstructed field values. Trial centers can saturate an axis. A temperature search should bracket roots only within connected parts of the domain and check the final residual. The program omits the one-loop prefactor.

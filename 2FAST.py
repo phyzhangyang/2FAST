@@ -18,11 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from math import log, pi, sqrt
 from typing import Any, Callable
 
 import numpy as np
-from numpy.polynomial import Polynomial
+from numpy.polynomial import Polynomial, polynomial as poly
 
 
 @dataclass(frozen=True)
@@ -164,6 +165,19 @@ def _shape_variables(parameters: QuarticParameters) -> dict[str, float]:
     return {"gamma": gamma, "eta": eta, "d": d, "epsilon": epsilon}
 
 
+def _domain_values(shape):
+    """Suppress coefficient conversion roundoff only when comparing empirical cuts."""
+    def snap(x, cuts):
+        return next((c for c in cuts if abs(x-c) < 2.e-14), x)
+
+    return (
+        snap(shape["gamma"], (.18, .35, 1.5, 2.)),
+        snap(shape["eta"], (.04, .4, .7, .78, .8, 1., 2.5, 4.)),
+        snap(shape["epsilon"], (.035, .39, .4, .79, .8, .95, .99995)),
+        snap(shape["d"], (1.,)),
+    )
+
+
 def _validate_quartic(
     parameters: QuarticParameters,
 ) -> tuple[dict[str, float], str | None, list[FailedCondition]]:
@@ -224,69 +238,42 @@ def _validate_quartic(
     if failures:
         return shape, None, failures
 
-    # Refined empirical reliability domain.  This is not a physical phase
-    # boundary.
-    branch: str | None = None
-    if eta >= 1.0 and epsilon < 0.4:
-        branch = "conic"
-        if d >= 1.0:
-            failures.append(
-                FailedCondition(
-                    "validated_depth_domain",
-                    "The vacuum-depth difference of the strong-barrier branch is outside the validated domain",
-                    d,
-                    "d < 1",
-                    "validation_domain",
-                )
-            )
-    elif 0.0 < eta < 1.0:
-        branch = "conic" if eta >= 0.4 and epsilon < 0.4 else "moment"
-        if not (0.5 < gamma < 2.0):
-            failures.append(
-                FailedCondition(
-                    "validated_gradient_domain",
-                    "The field-gradient costs are too different for the validated domain",
-                    gamma,
-                    "0.5 < gamma < 2",
-                    "validation_domain",
-                )
-            )
-        if branch == "moment" and eta >= 0.8:
-            failures.append(
-                FailedCondition(
-                    "validated_moment_barrier_domain",
-                    "The mixed barrier is too strong for the validated variable-amplitude branch",
-                    eta,
-                    "eta < 0.8 unless eta >= 0.4 and epsilon < 0.4 selects the conic branch",
-                    "validation_domain",
-                )
-            )
-        elif (
-            branch == "moment"
-            and eta > 0.7
-            and gamma > 1.5
-            and epsilon > 0.8
-        ):
-            failures.append(
-                FailedCondition(
-                    "validated_soft_corner_domain",
-                    "This asymmetric soft-wall corner lies outside the refined validation domain",
-                    eta,
-                    "not (eta > 0.7 and gamma > 1.5 and epsilon > 0.8)",
-                    "validation_domain",
-                )
-            )
+    gamma, eta, epsilon, d = _domain_values(shape)
+    regular = .35 < gamma < 2.
+    wall = eta >= .4 and epsilon < .4
+    corner = eta > .7 and gamma > 1.5 and epsilon > .8
+    if wall and ((eta >= 1 and d < 1) or (eta < 1 and regular)):
+        return shape, "conic", []
+    if regular and eta < .8 and not wall and not corner:
+        return shape, "moment", []
+    if ((regular and .8 <= eta < 4 and .4 <= epsilon <= .99995)
+            or (regular and .7 < eta < .8 and corner and epsilon <= .99995)
+            or (.18 < gamma <= .35 and .04 < eta < .78 and .035 < epsilon < .95)):
+        return shape, "center", []
+
+    def reject(code, message, value, requirement):
+        failures.append(FailedCondition(code, message, value, requirement, "validation_domain"))
+
+    if wall and eta >= 1:
+        reject("validated_depth_domain", "The wall exceeds the tested depth range", d, "d < 1")
+    elif gamma <= .35:
+        if gamma <= .18:
+            reject("validated_gradient_domain", "The gradient ratio is too small", gamma, "gamma > 0.18")
+        if not .04 < eta < .78:
+            reject("center_barrier_domain", "Barrier outside the low-gamma sample", eta, "0.04 < eta < 0.78")
+        if not .035 < epsilon < .95:
+            reject("center_bias_domain", "Bias outside the low-gamma sample", epsilon, "0.035 < epsilon < 0.95")
     else:
-        failures.append(
-            FailedCondition(
-                "validated_branch_domain",
-                "No accuracy validation is available for this strong-barrier region near loss of metastability",
-                epsilon,
-                "eta >= 1 requires epsilon < 0.4",
-                "validation_domain",
-            )
-        )
-    return shape, branch, failures
+        if gamma >= 2.:
+            reject("validated_gradient_domain", "The gradient ratio is too large", gamma, "gamma < 2")
+        if eta >= 4.:
+            reject("center_barrier_domain", "Barrier outside the center sample", eta, "eta < 4")
+        if (eta >= .8 or corner) and epsilon > .99995:
+            reject("center_bias_domain", "Bias outside the center sample", epsilon, "epsilon <= 0.99995")
+    if not failures:
+        reject("validated_branch_domain", "No tested coefficient range contains this point",
+               epsilon, "membership in the conic, moment or independent-center domain")
+    return shape, None, failures
 
 
 def _dimensionless_potential(shape: dict[str, float]) -> _Potential:
@@ -357,12 +344,17 @@ def _sin_cos_theta(f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return sin_theta, cos_theta
 
 
+@lru_cache(maxsize=2)
+def _gauss_rule(order: int):
+    return np.polynomial.legendre.leggauss(order)
+
+
 def _gauss_integral(
     function: Callable[[np.ndarray], np.ndarray],
     boundaries: list[float],
     order: int = 64,
 ) -> float:
-    nodes, weights = np.polynomial.legendre.leggauss(order)
+    nodes, weights = _gauss_rule(order)
     clean = sorted({max(0.0, float(item)) for item in boundaries if np.isfinite(item)})
     clean = [item for i, item in enumerate(clean) if i == 0 or item > clean[i - 1]]
     total = 0.0
@@ -422,6 +414,8 @@ def _conic_action(
             - 0.5 * potential.lambda_hs * f_sum**2,
         ]
     )
+    # Positive transverse masses imply a unique positive root and W_m > 0.
+    # Retain both numerical guards in case of roundoff.
     roots = np.roots(coefficients)
     nonnegative = [
         float(root.real)
@@ -607,7 +601,7 @@ def _moment_action(
     potential: _Potential,
     shape: dict[str, float],
     *,
-    soft_weight_power: float = 4.0,
+    soft_weight_power: float = 1.5,
 ) -> tuple[float, dict[str, float]]:
     gamma, eta, epsilon = shape["gamma"], shape["eta"], shape["epsilon"]
     v, w = potential.v, potential.w
@@ -876,6 +870,262 @@ def _moment_action(
     }
 
 
+def _seed_actions(alpha, gamma, eta, epsilon):
+    """Minimum over the bend at each fixed alpha, in units sqrt(a_s)/lambda_s."""
+    d = eta * epsilon
+    v2 = (1 + d) / gamma
+    nodes, weights = _gauss_rule(24)
+    wall = np.maximum(0., alpha + log(2))
+    edges = np.stack([np.zeros_like(wall), np.maximum(0., wall-24),
+                      np.maximum(0., wall-9), wall, wall+9, wall+30], axis=1)
+    half = np.diff(edges, axis=1)[:, :, None] / 2
+    x = (edges[:, :-1, None] + half*(1+nodes)).reshape(len(alpha), -1)
+    w = (half*weights).reshape(x.shape)*x*x
+    z = alpha[:, None] + log(2) - np.logaddexp(x, -x)
+    y, j = np.exp(-np.logaddexp(0., -2*z)), np.exp(-np.logaddexp(0., 2*z))
+    overlap = y*j
+    th = .5*w*overlap*np.tanh(x)**2
+    k = np.stack([(th*(v2*j*(2*y-j)**i + y*(2*j-y)**i)).sum(axis=1)
+                  for i in range(3)], axis=1)
+    k[:, 1] *= 2
+    # Expand 4U = [(1+d)H^2+Sigma^2-1]^2 + 2(1+d)H^2(eta Sigma^2-d).
+    a, b, c = d*y, -2*(2+d)*overlap, overlap*((1+d)*j+y)
+    mixed, depth = eta*(1+d)/2, d*(1+d)/2
+    terms = (a*a/4 + mixed*overlap - depth*y,
+             a*b/2 - 2*mixed*overlap + 2*depth*overlap,
+             (b*b+2*a*c)/4 + mixed*overlap*(1+2*overlap) - depth*overlap*j,
+             b*c/2 - 2*mixed*overlap**2, c*c/4 + mixed*overlap**3)
+    v = np.stack([(w*t).sum(axis=1) for t in terms], axis=1)
+    # The stationary bends solve 3 K' W - K W' = 0. Batch the companion matrices.
+    p = np.zeros((len(alpha), 6))
+    for i in range(3):
+        for j in range(5):
+            if i+j:
+                p[:, i+j-1] += (3*i-j)*k[:, i]*v[:, j]
+    matrices = np.zeros((len(alpha), 5, 5))
+    matrices[:, 1:, :-1] = np.eye(4)
+    matrices[:, 0, :] = -p[:, -2::-1]/p[:, -1, None]
+    roots = np.linalg.eigvals(matrices)
+    inside = (abs(roots.imag) < 1.e-7) & (roots.real > 0) & (roots.real < 1)
+    bend = np.column_stack([np.zeros(len(alpha)), np.ones(len(alpha)),
+                            np.where(inside, roots.real, 0.)])
+    kinetic = poly.polyval(bend, k.T[:, :, None], tensor=False)
+    potential = poly.polyval(bend, v.T[:, :, None], tensor=False)
+    ok = (kinetic > 0) & (potential < 0)
+    size = np.sqrt(kinetic/(3*np.where(ok, -potential, 1.)))
+    actions = np.where(ok, (8*pi/3)*kinetic*size, np.inf)
+    best = (np.arange(len(alpha)), actions.argmin(axis=1))
+    return actions[best], bend[best]
+
+
+def _center_seed(gamma, eta, epsilon):
+    """One fixed scan and a single parabolic interpolation in asinh(alpha)."""
+    grid = np.linspace(np.arcsinh(-9.), np.arcsinh(max(25., 16./epsilon)), 58)
+    actions, bends = _seed_actions(np.sinh(grid), gamma, eta, epsilon)
+    local = ((actions[1:-1] <= actions[:-2]) & (actions[1:-1] <= actions[2:])
+             & np.isfinite(actions[1:-1]))
+    indices = np.flatnonzero(local)+1
+    if not len(indices):
+        raise _ConstructionError("center_seed", "No interior seed minimum with K > 0 and W < 0")
+    logs = np.log(actions[indices[:, None] + np.arange(-1, 2)])
+    good = np.isfinite(logs).all(axis=1)
+    left, mid, right = logs[good].T
+    curvature = left - 2*mid + right
+    shift = np.zeros(len(indices))
+    shift[good] = np.divide(left-right, 2*curvature, out=np.zeros_like(left),
+                            where=curvature > 0)
+    trial = np.sinh(grid[indices]+(grid[1]-grid[0])*np.clip(shift, -1, 1))
+    values, trial_bends = _seed_actions(trial, gamma, eta, epsilon)
+    candidates = np.r_[actions[indices], values]
+    j = np.argmin(candidates)
+    if min(actions[0], actions[-1]) < candidates[j]:
+        raise _ConstructionError("center_seed_edge", "The seed minimum is outside the amplitude grid")
+    return (np.r_[np.sinh(grid[indices]), trial][j],
+            np.r_[bends[indices], trial_bends][j])
+
+
+def _center_profiles(alpha, bend):
+    """Center-normalized H and 1-Sigma, their x derivatives, and integration weights."""
+    wall = max(0., alpha + log(2))
+    breaks = np.unique([0., max(0., wall-8), wall, wall+8, wall+36])
+    nodes, weights = _gauss_rule(64)
+    half = np.diff(breaks)[:, None]/2
+    x = (breaks[:-1, None]+half*(1+nodes)).ravel()
+    weight = (half*weights).ravel()*x*x
+    sn, cs = _sin_cos_theta(alpha - _log_cosh(x))
+    s0, c0 = _sin_cos_theta(np.asarray(alpha))
+    f0 = s0*(1-bend*c0**2)
+    q0 = s0**2*(1/(1+c0) + bend*c0)
+    tp = -sn*cs*np.tanh(x)
+    u = np.array([sn*(1-bend*cs**2)/f0, sn**2*(1/(1+cs)+bend*cs)/q0])
+    up = np.array([cs*(1+2*bend-3*bend*cs**2)*tp/f0,
+                   sn*(1+2*bend-3*bend*sn**2)*tp/q0])
+    return weight, u, up, (f0, q0)
+
+
+def _unit_roots(polynomial):
+    coeff = polynomial.coef
+    norm = np.max(abs(coeff))
+    if not norm:
+        return []
+    roots = Polynomial(coeff/norm).trim(1.e-13).roots()
+    return [min(1., z.real) for z in roots if abs(z.imag) < 2.e-7 and 0 < z.real <= 1+2.e-8]
+
+
+def _center_amplitudes(gamma, eta, d, weight, u, up, seed):
+    """Solve for X=H(0)^2 and b=1-Sigma(0), including the two allowed faces."""
+    f, q = u
+    fp, qp = up
+    fh, qs, f2, f4, q2, q3, q4, f2q, f2q2 = weight @ np.column_stack(
+        (fp**2, qp**2, f**2, f**4, q**2, q**3, q**4, f**2*q, f**2*q*q))
+    kh, ks = .5*(1+d)/gamma*fh, .5*qs
+    p = .25*(1+d)**2*f4
+    s = .5*(1+d)*Polynomial([(eta-d)*f2, -2*(1+eta)*f2q, (1+eta)*f2q2])
+    t = Polynomial([0., 0., q2, -q3, q4/4])
+    b = Polynomial([0., 1.])
+    numer = kh*t.deriv()-2*ks*b*s
+    denom = 4*ks*p*b-kh*s.deriv()
+    linear = 2*(kh*s-ks*p*b*b)
+    const = 3*kh*t-ks*b*b*s
+    eq = kh*p*numer*numer + linear*numer*denom + const*denom*denom
+    # denom > 0 for 0 < b <= 1. Divide out the forbidden root b=0.
+    candidates = [(seed[0]**2, seed[1]), (1., 1.)]
+    candidates.extend((numer(r)/denom(r), r) for r in _unit_roots(Polynomial(eq.coef[1:])))
+    candidates.extend((x, 1.) for x in _unit_roots(Polynomial([const(1.), linear(1.), kh*p])))
+    edge = 6*ks*b*(p+s+t) - (kh+ks*b*b)*(s.deriv()+t.deriv())
+    candidates.extend((1., r) for r in _unit_roots(edge))
+    best = None
+    for x, r in candidates:
+        if not (0 < x <= 1+2.e-8 and 0 < r <= 1+2.e-8):
+            continue
+        x, r = min(1., x), min(1., r)
+        k, w = kh*x+ks*r*r, p*x*x+s(r)*x+t(r)
+        core = (r*(2-r))**2/4 + (1+d)*x*((1+d)*(x-2)/4 + (1+eta)*(1-r)**2/2)
+        if k <= 0 or w >= 0 or core >= 0:
+            continue
+        score = k*sqrt(-k/(3*w))
+        if best is None or score < best[0]:
+            best = (score, sqrt(x), r)
+    if best is None:
+        raise _ConstructionError("center_amplitudes", "No physical center with W < 0 and U(0) < 0")
+    return best[1:]
+
+
+def _center_action(potential, shape):
+    """Independent-center estimate with two prescribed wall deformations."""
+    g, e, d = shape["gamma"], shape["eta"], shape["d"]
+    alpha, bend = _center_seed(g, e, shape["epsilon"])
+    w, u, up, seed = _center_profiles(alpha, bend)
+    a, b = _center_amplitudes(g, e, d, w, u, up, seed)
+    amp = np.array([potential.v*a, -b])[:, None]
+    h, s = amp*u + np.array([[0.], [1.]])
+    hp, sp = amp*up
+    du = (s-1)*(s+1)
+    K = .5*(w @ (hp*hp+sp*sp))
+    W = w @ (.25*du**2+.5*g*h**2*(e-d+(1+e)*du)+.25*g*g*h**4)
+    if K <= 0 or W >= 0:
+        raise _ConstructionError("center_scale", "The independent-center scale requires K > 0 and W < 0")
+    # The wall modes are ordered a_f, a_q, b_f, b_q.
+    u1, up1 = u*(1-u), up*(1-2*u)
+    shifts = np.vstack((amp*u1, amp*u1*(2*u-1)))
+    derivs = np.vstack((amp*up1, amp*up*(6*u1-1)))
+    ind = np.arange(4) % 2
+    gh, gs = potential.gradient(h, s)
+    hh, hs, ss = potential.hessian(h, s)
+    dK = ((np.array([hp, sp])[ind]*derivs) @ w)/K
+    dW = ((np.array([gh, gs])[ind]*shifts) @ w)/W
+    d2K = ((derivs*w) @ derivs.T)*(ind[:, None] == ind[None, :])/K
+    d2W = np.array([[w @ (shifts[i]*shifts[j]*(hh, hs, ss)[ind[i]+ind[j]])
+                     for j in range(4)] for i in range(4)])/W
+    grad = 1.5*dK - .5*dW
+    hess = 1.5*(d2K-np.outer(dK, dK)) - .5*(d2W-np.outer(dW, dW))
+
+    def trial(n):
+        matrix = hess[:n, :n]
+        direction = np.zeros(4)
+        if np.linalg.eigvalsh(matrix)[0] > 1.e-12:
+            direction[:n] = -np.linalg.solve(matrix, grad[:n])
+        else:
+            direction[:n] = -grad[:n]
+        norm = np.max(np.abs(direction.reshape(2, 2)).sum(axis=0))
+        if norm < 1.e-13:
+            return (8*pi/3)*K*sqrt(-K/(3*W)), sqrt(-K/(3*W)), np.zeros(4)
+        direction /= norm
+        dh, ds = (direction[:, None]*shifts).reshape(2, 2, -1).sum(axis=0)
+        k = [K, K*(dK @ direction), .5*K*(direction @ d2K @ direction)]
+        cubic = g*g*h*dh**3+s*ds**3+g*(1+e)*dh*ds*(h*ds+s*dh)
+        quartic = .25*((g*dh*dh+ds*ds)**2+2*g*e*dh**2*ds**2)
+        v = [W, W*(dW @ direction), .5*W*(direction @ d2W @ direction), w @ cubic, w @ quartic]
+        eq = poly.polysub(3*poly.polymul(poly.polyder(k), v), poly.polymul(k, poly.polyder(v)))
+        roots = poly.polyroots(eq)
+        inside = (abs(roots.imag) < 1.e-7) & (roots.real > 0) & (roots.real < 1)
+        t = np.r_[0., 1., roots.real[inside]]
+        kt, wt = poly.polyval(t, k), poly.polyval(t, v)
+        good = (wt < 0) & (kt > 0)
+        length = np.sqrt(-kt[good]/(3*wt[good]))
+        actions = (8*pi/3)*kt[good]*length
+        j = actions.argmin()
+        return actions[j], length[j], t[good][j]*direction
+
+    action, length, coeff = min(trial(2), trial(4), key=lambda x: x[0])
+    return float(action), {
+        "alpha": float(alpha), "bend": float(bend), "L_dimensionless": float(length),
+        "h_center_over_v": float(a), "s_center_over_w": float(1-b),
+        "wall_a_h": float(coeff[0]), "wall_a_s": float(coeff[1]),
+        "wall_b_h": float(coeff[2]), "wall_b_s": float(coeff[3]),
+    }
+
+
+def _smoothstep(t):
+    t = min(1., max(0., t))
+    return t*t*(3-2*t)
+
+
+def _matched_moment(potential, shape):
+    """Match the moment action to the universal soft expansion at small xi."""
+    g, eta = shape["gamma"], shape["eta"]
+    mass_sq = g*(eta-shape["d"])
+    xi = (1+eta)**2*mass_sq/(eta*(2+eta))
+    weight = _smoothstep((.02-xi)/.01)
+    soft = 18.897251302220496*sqrt(mass_sq)/(g*g*eta*(2+eta))*(1+5.153124626350245*xi)
+    if weight == 1.:
+        action, diagnostics = soft, {}
+    else:
+        raw, diagnostics = _moment_action(potential, shape, soft_weight_power=1.5)
+        action = (1-weight)*raw + weight*soft
+        diagnostics["soft_weight_power"] = 1.5
+    diagnostics.update(xi=xi, endpoint_weight=weight)
+    return action, diagnostics
+
+
+def _estimate_reduced(potential, shape, branch):
+    """Interpolate actions in narrow overlap strips on the low-epsilon side."""
+    g, eta, eps, _ = _domain_values(shape)
+    if branch == "center":
+        return _center_action(potential, shape)
+    if branch == "conic":
+        action, diag = _conic_action(potential, shape)
+        if not (.35 < g < 2. and eta <= 2.5 and .39 < eps < .4):
+            return action, diag
+        weight = _smoothstep((eps-.39)/.01)
+        next_action = _matched_moment if eta < .8 else _center_action
+    elif branch == "moment":
+        if g > 1.5 and eta > .7 and eps == .8:
+            action, diag = _center_action(potential, shape)
+            diag["transition_weight"] = 1.
+            return action, diag
+        action, diag = _matched_moment(potential, shape)
+        if not (g > 1.5 and eta > .7 and .79 < eps < .8):
+            return action, diag
+        weight = _smoothstep((eps-.79)/.01)
+        next_action = _center_action
+    else:
+        raise _ConstructionError("unknown_branch", "No estimator branch applies")
+    other, _ = next_action(potential, shape)
+    diag["transition_weight"] = weight
+    return (1-weight)*action + weight*other, diag
+
+
 def estimate_quartic_action(
     a_h: float,
     a_s: float,
@@ -913,17 +1163,12 @@ def estimate_quartic_action(
 
     potential = _dimensionless_potential(shape)
     try:
-        if branch == "conic":
-            reduced_action, diagnostics = _conic_action(potential, shape)
-        else:
-            soft_weight_power = 1.5
-            reduced_action, diagnostics = _moment_action(
-                potential, shape, soft_weight_power=soft_weight_power
-            )
-            diagnostics = {
-                **diagnostics,
-                "soft_weight_power": soft_weight_power,
-            }
+        reduced_action, diagnostics = _estimate_reduced(potential, shape, branch)
+        if not np.isfinite(reduced_action) or reduced_action <= 0.:
+            raise _ConstructionError("nonpositive_action", "The estimated action must be positive and finite")
+    except (np.linalg.LinAlgError, FloatingPointError, OverflowError, ZeroDivisionError) as error:
+        failure = FailedCondition("numerical_construction", f"Numerical construction failed ({error})")
+        return ActionEstimate(False, None, None, branch, (failure,), shape, parameters, source, {})
     except _ConstructionError as error:
         return ActionEstimate(
             False,
