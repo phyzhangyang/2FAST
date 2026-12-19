@@ -870,93 +870,40 @@ def _moment_action(
     }
 
 
-def _seed_actions(alpha, gamma, eta, epsilon):
-    """Minimum over the bend at each fixed alpha, in units sqrt(a_s)/lambda_s."""
-    d = eta * epsilon
-    v2 = (1 + d) / gamma
-    nodes, weights = _gauss_rule(24)
-    wall = np.maximum(0., alpha + log(2))
-    edges = np.stack([np.zeros_like(wall), np.maximum(0., wall-24),
-                      np.maximum(0., wall-9), wall, wall+9, wall+30], axis=1)
-    half = np.diff(edges, axis=1)[:, :, None] / 2
-    x = (edges[:, :-1, None] + half*(1+nodes)).reshape(len(alpha), -1)
-    w = (half*weights).reshape(x.shape)*x*x
-    z = alpha[:, None] + log(2) - np.logaddexp(x, -x)
-    y, j = np.exp(-np.logaddexp(0., -2*z)), np.exp(-np.logaddexp(0., 2*z))
-    overlap = y*j
-    th = .5*w*overlap*np.tanh(x)**2
-    k = np.stack([(th*(v2*j*(2*y-j)**i + y*(2*j-y)**i)).sum(axis=1)
-                  for i in range(3)], axis=1)
-    k[:, 1] *= 2
-    # Expand 4U = [(1+d)H^2+Sigma^2-1]^2 + 2(1+d)H^2(eta Sigma^2-d).
-    a, b, c = d*y, -2*(2+d)*overlap, overlap*((1+d)*j+y)
-    mixed, depth = eta*(1+d)/2, d*(1+d)/2
-    terms = (a*a/4 + mixed*overlap - depth*y,
-             a*b/2 - 2*mixed*overlap + 2*depth*overlap,
-             (b*b+2*a*c)/4 + mixed*overlap*(1+2*overlap) - depth*overlap*j,
-             b*c/2 - 2*mixed*overlap**2, c*c/4 + mixed*overlap**3)
-    v = np.stack([(w*t).sum(axis=1) for t in terms], axis=1)
-    # The stationary bends solve 3 K' W - K W' = 0. Batch the companion matrices.
-    p = np.zeros((len(alpha), 6))
-    for i in range(3):
-        for j in range(5):
-            if i+j:
-                p[:, i+j-1] += (3*i-j)*k[:, i]*v[:, j]
-    matrices = np.zeros((len(alpha), 5, 5))
-    matrices[:, 1:, :-1] = np.eye(4)
-    matrices[:, 0, :] = -p[:, -2::-1]/p[:, -1, None]
-    roots = np.linalg.eigvals(matrices)
-    inside = (abs(roots.imag) < 1.e-7) & (roots.real > 0) & (roots.real < 1)
-    bend = np.column_stack([np.zeros(len(alpha)), np.ones(len(alpha)),
-                            np.where(inside, roots.real, 0.)])
-    kinetic = poly.polyval(bend, k.T[:, :, None], tensor=False)
-    potential = poly.polyval(bend, v.T[:, :, None], tensor=False)
-    ok = (kinetic > 0) & (potential < 0)
-    size = np.sqrt(kinetic/(3*np.where(ok, -potential, 1.)))
-    actions = np.where(ok, (8*pi/3)*kinetic*size, np.inf)
-    best = (np.arange(len(alpha)), actions.argmin(axis=1))
-    return actions[best], bend[best]
-
-
 def _center_seed(gamma, eta, epsilon):
-    """One fixed scan and a single parabolic interpolation in asinh(alpha)."""
-    grid = np.linspace(np.arcsinh(-9.), np.arcsinh(max(25., 16./epsilon)), 58)
-    actions, bends = _seed_actions(np.sinh(grid), gamma, eta, epsilon)
-    local = ((actions[1:-1] <= actions[:-2]) & (actions[1:-1] <= actions[2:])
-             & np.isfinite(actions[1:-1]))
-    indices = np.flatnonzero(local)+1
-    if not len(indices):
-        raise _ConstructionError("center_seed", "No interior seed minimum with K > 0 and W < 0")
-    logs = np.log(actions[indices[:, None] + np.arange(-1, 2)])
-    good = np.isfinite(logs).all(axis=1)
-    left, mid, right = logs[good].T
-    curvature = left - 2*mid + right
-    shift = np.zeros(len(indices))
-    shift[good] = np.divide(left-right, 2*curvature, out=np.zeros_like(left),
-                            where=curvature > 0)
-    trial = np.sinh(grid[indices]+(grid[1]-grid[0])*np.clip(shift, -1, 1))
-    values, trial_bends = _seed_actions(trial, gamma, eta, epsilon)
-    candidates = np.r_[actions[indices], values]
-    j = np.argmin(candidates)
-    if min(actions[0], actions[-1]) < candidates[j]:
-        raise _ConstructionError("center_seed_edge", "The seed minimum is outside the amplitude grid")
-    return (np.r_[np.sinh(grid[indices]), trial][j],
-            np.r_[bends[indices], trial_bends][j])
+    """Explicit trial parameters from the two limits and the midpoint speed."""
+    d = eta * epsilon
+    # Match the small-amplitude profile to the heavy-field valley.
+    t = (1 + eta)**2
+    soft_bend = (t - 1) / (t + 1 + sqrt(3*t + 1))
+    soft_alpha = .5*log(6*pi*pi*(1-epsilon) /
+                        ((pi*pi-6)*(1+eta)*(2+eta)*(1-soft_bend)**2))
+
+    # Use the approximate planar bend in the full surface potential.
+    c = 3*eta/(4+3*eta)
+    surface = (c*(4-c))**2/48 + eta/4*((1-c)**2 + c*c*(1-c)/3 + c**4/30)
+    alpha = (1-epsilon)*8*surface/d + soft_alpha
+    bend = (1-epsilon)*c + epsilon*soft_bend
+    # Match the speed slope at the wall midpoint and turn it off at instability.
+    beta = .5*(1-epsilon)*(1+d-gamma)/(1+d+gamma)*(1-2.5*bend)/(1+.5*bend)
+    return alpha, bend, beta
 
 
-def _center_profiles(alpha, bend):
+def _center_profiles(alpha, bend, beta):
     """Center-normalized H and 1-Sigma, their x derivatives, and integration weights."""
     wall = max(0., alpha + log(2))
-    breaks = np.unique([0., max(0., wall-8), wall, wall+8, wall+36])
+    # The outer tail decays as exp[-(1-beta)*x].
+    breaks = np.unique([0., max(0., wall-8), wall, wall+8, wall+8+28/(1-beta)])
     nodes, weights = _gauss_rule(64)
     half = np.diff(breaks)[:, None]/2
     x = (breaks[:-1, None]+half*(1+nodes)).ravel()
     weight = (half*weights).ravel()*x*x
-    sn, cs = _sin_cos_theta(alpha - _log_cosh(x))
-    s0, c0 = _sin_cos_theta(np.asarray(alpha))
+    z = alpha - _log_cosh(x)
+    sn, cs = _sin_cos_theta(z + beta*_log_cosh(z))
+    s0, c0 = _sin_cos_theta(np.asarray(alpha + beta*_log_cosh(alpha)))
     f0 = s0*(1-bend*c0**2)
     q0 = s0**2*(1/(1+c0) + bend*c0)
-    tp = -sn*cs*np.tanh(x)
+    tp = -sn*cs*np.tanh(x)*(1 + beta*np.tanh(z))
     u = np.array([sn*(1-bend*cs**2)/f0, sn**2*(1/(1+cs)+bend*cs)/q0])
     up = np.array([cs*(1+2*bend-3*bend*cs**2)*tp/f0,
                    sn*(1+2*bend-3*bend*sn**2)*tp/q0])
@@ -1014,8 +961,8 @@ def _center_amplitudes(gamma, eta, d, weight, u, up, seed):
 def _center_action(potential, shape):
     """Independent-center estimate with two prescribed wall deformations."""
     g, e, d = shape["gamma"], shape["eta"], shape["d"]
-    alpha, bend = _center_seed(g, e, shape["epsilon"])
-    w, u, up, seed = _center_profiles(alpha, bend)
+    alpha, bend, beta = _center_seed(g, e, shape["epsilon"])
+    w, u, up, seed = _center_profiles(alpha, bend, beta)
     a, b = _center_amplitudes(g, e, d, w, u, up, seed)
     amp = np.array([potential.v*a, -b])[:, None]
     h, s = amp*u + np.array([[0.], [1.]])
@@ -1069,7 +1016,7 @@ def _center_action(potential, shape):
 
     action, length, coeff = min(trial(2), trial(4), key=lambda x: x[0])
     return float(action), {
-        "alpha": float(alpha), "bend": float(bend), "L_dimensionless": float(length),
+        "alpha": float(alpha), "bend": float(bend), "beta": float(beta), "L_dimensionless": float(length),
         "h_center_over_v": float(a), "s_center_over_w": float(1-b),
         "wall_a_h": float(coeff[0]), "wall_a_s": float(coeff[1]),
         "wall_b_h": float(coeff[2]), "wall_b_s": float(coeff[3]),
